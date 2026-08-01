@@ -1,5 +1,16 @@
 const { v4: uuidv4 } = require('uuid');
 const db = require('./database');
+const {
+  AnalysisCache,
+  ComponentCache,
+  analyzeGraph,
+  analyzeIncremental,
+  findPath: graphFindPath,
+  computeVersion,
+  compareIds,
+  WindowAnalyzer,
+  RootCauseAnalyzer
+} = require('./graph');
 
 const PRESET_SUBNETS = [
   { id: 'subnet-core', name: '核心网络', cidr: '10.0.1.0/24', color: '#3b82f6' },
@@ -55,6 +66,22 @@ class TopologyStore {
     this.deviceStatus = {};
     this.linkStatus = {};
     this.initialized = false;
+    // 图分析缓存：键 = 数据版本 + 分析参数；分量缓存支持按节点失效。
+    // 缓存仅为性能优化，进程重启后从数据库重建结果一致。
+    this._analysisCache = new AnalysisCache();
+    this._componentCache = new ComponentCache();
+    this._analysisParams = { thresholds: { warning: 80, critical: 90 } };
+    this._lastSnapshot = null;
+    this._lastAnalysis = null;
+    // 时间窗口分析器：惰性创建，窗口参数与阈值参数保持一致。
+    this._windowAnalyzer = null;
+    this._windowParams = { windowMs: 60000, thresholds: this._analysisParams.thresholds };
+    // 根因关联分析器：基于结构 change set 与窗口事件。
+    this._rootCauseAnalyzer = null;
+    // 版本注册表与冻结调查包：分享链接固定版本，新结果不回填旧包。
+    this._analysisByVersion = new Map();
+    this._investigations = new Map();
+    this._maxVersions = 50;
   }
 
   async init() {
@@ -76,12 +103,13 @@ class TopologyStore {
         );
       }
     }
-    this.subnets = await db.all('SELECT * FROM subnets');
+    this.subnets = await db.all('SELECT * FROM subnets ORDER BY id ASC');
   }
 
   async _loadData() {
-    this.devices = await db.all('SELECT * FROM devices');
-    this.links = await db.all('SELECT id, source, target, bandwidth, broken FROM links');
+    // 显式 ORDER BY + 图模型层内部再按稳定 ID 排序，禁止依赖 SQLite 返回顺序。
+    this.devices = await db.all('SELECT * FROM devices ORDER BY id ASC');
+    this.links = await db.all('SELECT id, source, target, bandwidth, broken FROM links ORDER BY id ASC');
 
     if (this.devices.length === 0) {
       for (const dev of PRESET_DEVICES) {
@@ -244,6 +272,7 @@ class TopologyStore {
     );
     this.devices.push(device);
     this.deviceStatus[id] = { status: 'online', lastChange: new Date().toISOString() };
+    this._componentCache.invalidateNodes([id]);
     return device;
   }
 
@@ -255,15 +284,24 @@ class TopologyStore {
       'UPDATE devices SET hostname = ?, ip = ?, type = ?, ports = ?, subnet = ?, x = ?, y = ? WHERE id = ?',
       [this.devices[idx].hostname, this.devices[idx].ip, this.devices[idx].type, this.devices[idx].ports, this.devices[idx].subnet, this.devices[idx].x, this.devices[idx].y, id]
     );
+    this._componentCache.invalidateNodes([id]);
     return this.devices[idx];
   }
 
   async deleteDevice(id) {
+    const affected = new Set([id]);
+    for (const l of this.links) {
+      if (l.source === id || l.target === id) {
+        affected.add(l.source);
+        affected.add(l.target);
+      }
+    }
     this.devices = this.devices.filter(d => d.id !== id);
     this.links = this.links.filter(l => l.source !== id && l.target !== id);
     delete this.deviceStatus[id];
     await db.run('DELETE FROM devices WHERE id = ?', [id]);
     await db.run('DELETE FROM links WHERE source = ? OR target = ?', [id, id]);
+    this._componentCache.invalidateNodes(Array.from(affected));
     return true;
   }
 
@@ -286,13 +324,16 @@ class TopologyStore {
     );
     this.links.push(link);
     this.linkStatus[id] = { utilization: Math.floor(Math.random() * 30), lastUpdate: new Date().toISOString() };
+    this._componentCache.invalidateNodes([link.source, link.target]);
     return link;
   }
 
   async deleteLink(id) {
+    const link = this.links.find(l => l.id === id);
     this.links = this.links.filter(l => l.id !== id);
     delete this.linkStatus[id];
     await db.run('DELETE FROM links WHERE id = ?', [id]);
+    if (link) this._componentCache.invalidateNodes([link.source, link.target]);
     return true;
   }
 
@@ -302,6 +343,7 @@ class TopologyStore {
     link.broken = true;
     this.linkStatus[id] = { utilization: 0, lastUpdate: new Date().toISOString(), broken: true };
     await db.run('UPDATE links SET broken = 1 WHERE id = ?', [id]);
+    this._componentCache.invalidateNodes([link.source, link.target]);
     return true;
   }
 
@@ -311,22 +353,195 @@ class TopologyStore {
     link.broken = false;
     this.linkStatus[id] = { utilization: Math.floor(Math.random() * 30), lastUpdate: new Date().toISOString() };
     await db.run('UPDATE links SET broken = 0 WHERE id = ?', [id]);
+    this._componentCache.invalidateNodes([link.source, link.target]);
     return true;
   }
 
   getTopology() {
+    // 输出按稳定 ID 排序：相同数据状态必然产生相同 JSON 顺序。
+    const devices = this.devices.slice().sort((a, b) => compareIds(a.id, b.id));
+    const links = this.links.slice().sort((a, b) => compareIds(a.id, b.id));
     return {
-      devices: this.devices.map(d => ({
+      devices: devices.map(d => ({
         ...d,
         status: this.deviceStatus[d.id] || { status: 'online' }
       })),
-      links: this.links.map(l => ({
+      links: links.map(l => ({
         ...l,
         status: this.linkStatus[l.id] || { utilization: 0 },
         broken: l.broken
       })),
       subnets: this.subnets
     };
+  }
+
+  // 构建图模型层输入快照：设备 + 链路 + 指标（状态/利用率），可选告警。
+  // 采样时间戳不进入快照，避免只有时间变化时制造结构变化。
+  _buildSnapshot(alerts = []) {
+    return {
+      devices: this.devices.map(d => ({
+        id: d.id,
+        hostname: d.hostname,
+        ip: d.ip,
+        type: d.type,
+        ports: d.ports,
+        subnet: d.subnet,
+        x: d.x,
+        y: d.y,
+        status: this.deviceStatus[d.id]?.status || 'unknown'
+      })),
+      links: this.links.map(l => ({
+        id: l.id,
+        source: l.source,
+        target: l.target,
+        bandwidth: l.bandwidth,
+        broken: !!l.broken,
+        utilization: this.linkStatus[l.id]?.utilization ?? 0
+      })),
+      alerts: alerts.map(a => ({
+        id: a.id,
+        type: a.type,
+        deviceId: a.deviceId ?? a.device_id ?? null,
+        linkId: a.linkId ?? a.link_id ?? null,
+        severity: a.severity,
+        message: a.message,
+        time: a.time
+      }))
+    };
+  }
+
+  // 图分析入口：路由层只调用这里，不得重新实现图算法。
+  // 相同数据版本 + 相同参数 => 命中缓存；同一版本并发计算自动合并；
+  // 数据变化时基于上一快照做确定性增量分析，只重算受影响分量。
+  async getAnalysis() {
+    const alerts = await this.getAlerts();
+    const snapshot = this._buildSnapshot(alerts);
+    const params = this._analysisParams;
+    const prevSnapshot = this._lastSnapshot;
+    const prevAnalysis = this._lastAnalysis;
+
+    const { result, fromCache } = await this._analysisCache.getOrCompute(
+      computeVersion(snapshot),
+      params,
+      async () => {
+        if (prevSnapshot && prevAnalysis) {
+          return analyzeIncremental(prevSnapshot, snapshot, params, this._componentCache);
+        }
+        return {
+          analysis: analyzeGraph(snapshot, params),
+          changeSet: null,
+          stats: { mode: 'full' }
+        };
+      }
+    );
+
+    this._lastSnapshot = snapshot;
+    this._lastAnalysis = result.analysis;
+    // 登记版本（冻结副本），供调查包与分享链接按版本检索
+    if (!this._analysisByVersion.has(result.analysis.version)) {
+      this._analysisByVersion.set(result.analysis.version, structuredClone({
+        analysis: result.analysis,
+        changeSet: result.changeSet,
+        stats: result.stats
+      }));
+      if (this._analysisByVersion.size > this._maxVersions) {
+        const oldest = this._analysisByVersion.keys().next().value;
+        this._analysisByVersion.delete(oldest);
+        this._investigations.delete(oldest);
+      }
+    }
+    return {
+      ...result.analysis,
+      changeSet: result.changeSet,
+      stats: result.stats,
+      cache: { hit: fromCache, ...this._analysisCache.stats() }
+    };
+  }
+
+  // ---- 时间窗口分析 ----
+  // 实体沿用图分析的稳定分量 ID；摄入只重算受影响分量摘要。
+
+  _getWindowAnalyzer() {
+    if (!this._windowAnalyzer) this._windowAnalyzer = new WindowAnalyzer(this._windowParams);
+    return this._windowAnalyzer;
+  }
+
+  // 摄入指标快照序列：[{ timestamp, metrics: { links: {id: {utilization}}, devices: {id: {status}} } }]
+  async ingestWindowSnapshots(snapshots) {
+    const analysis = await this.getAnalysis();
+    const analyzer = this._getWindowAnalyzer();
+    analyzer.setTopology({ devices: analysis.nodes, links: analysis.edges });
+    return analyzer.ingest(snapshots);
+  }
+
+  getWindows() {
+    return this._getWindowAnalyzer().getState();
+  }
+
+  getWindowEvents(filters = {}) {
+    let events = this._getWindowAnalyzer().getState().events;
+    if (filters.type) events = events.filter(e => e.type === filters.type);
+    if (filters.entityId) events = events.filter(e => e.entityId === filters.entityId);
+    if (filters.componentId) events = events.filter(e => e.componentId === filters.componentId);
+    if (filters.windowId) events = events.filter(e => e.windowId === filters.windowId);
+    if (filters.severity) events = events.filter(e => e.severity === filters.severity);
+    return events;
+  }
+
+  resetWindows() {
+    this._windowAnalyzer = null;
+    this._rootCauseAnalyzer = null; // 证据清空，关联状态一并重置（显式操作，非静默覆盖）
+    this._investigations.clear(); // 冻结包内含窗口/根因证据，一并清空
+    return true;
+  }
+
+  // ---- 调查工作流：固定版本的冻结调查包 ----
+
+  // 已知版本列表（按产生顺序，确定性）。
+  listInvestigations() {
+    return Array.from(this._analysisByVersion.keys()).map(version => ({
+      version,
+      pinned: this._investigations.has(version)
+    }));
+  }
+
+  // 按版本获取冻结调查包：首次固定时打包当前证据状态（拓扑分析、
+  // 窗口事件、根因、告警），之后到达的新数据不回填旧包。
+  async getInvestigation(version) {
+    if (this._investigations.has(version)) return this._investigations.get(version);
+    const entry = this._analysisByVersion.get(version);
+    if (!entry) return null;
+    const bundle = {
+      version,
+      pinned: true,
+      analysis: structuredClone(entry.analysis),
+      changeSet: structuredClone(entry.changeSet),
+      rootcause: this._rootCauseAnalyzer ? structuredClone(this._rootCauseAnalyzer.getState()) : null,
+      windows: structuredClone(this._getWindowAnalyzer().getState()),
+      alerts: await this.getAlerts()
+    };
+    this._investigations.set(version, bundle);
+    return bundle;
+  }
+
+  // ---- 根因关联与影响传播 ----
+
+  _getRootCauseAnalyzer() {
+    if (!this._rootCauseAnalyzer) this._rootCauseAnalyzer = new RootCauseAnalyzer(this._analysisParams);
+    return this._rootCauseAnalyzer;
+  }
+
+  // 惰性重算：仅在拓扑版本或窗口事件变化时重算受影响分量的事件。
+  async getRootCause() {
+    const analysis = await this.getAnalysis();
+    const windowState = this._getWindowAnalyzer().getState();
+    const alerts = await this.getAlerts();
+    return this._getRootCauseAnalyzer().update({
+      topology: analysis,
+      events: windowState.events,
+      changeSet: analysis.changeSet,
+      alerts
+    });
   }
 
   async getAlerts(filters = {}) {
@@ -416,78 +631,28 @@ class TopologyStore {
     };
   }
 
+  // 路径追踪：委托纯图模型层的确定性 BFS，此处不做任何图计算。
   findPath(sourceId, targetId) {
-    const adj = {};
-    this.devices.forEach(d => { adj[d.id] = []; });
-    this.links.forEach(l => {
-      if (l.broken) return;
-      if (adj[l.source]) adj[l.source].push({ nodeId: l.target, linkId: l.id });
-      if (adj[l.target]) adj[l.target].push({ nodeId: l.source, linkId: l.id });
-    });
-
-    const visited = new Set();
-    const queue = [{ nodeId: sourceId, path: [], links: [] }];
-    visited.add(sourceId);
-
-    while (queue.length > 0) {
-      const { nodeId, path, links } = queue.shift();
-      if (nodeId === targetId) {
-        return { devices: [...path, nodeId], links, found: true };
-      }
-      for (const neighbor of (adj[nodeId] || [])) {
-        if (!visited.has(neighbor.nodeId)) {
-          visited.add(neighbor.nodeId);
-          queue.push({
-            nodeId: neighbor.nodeId,
-            path: [...path, nodeId],
-            links: [...links, neighbor.linkId]
-          });
-        }
-      }
-    }
-    return { devices: [], links: [], found: false };
+    return graphFindPath(this._buildSnapshot(), sourceId, targetId);
   }
 
-  getPartitions() {
-    const adj = {};
-    this.devices.forEach(d => { adj[d.id] = []; });
-    this.links.forEach(l => {
-      if (l.broken) return;
-      if (adj[l.source]) adj[l.source].push(l.target);
-      if (adj[l.target]) adj[l.target].push(l.source);
-    });
-
-    const visited = new Set();
-    const partitions = [];
-
-    for (const device of this.devices) {
-      if (visited.has(device.id)) continue;
-      const queue = [device.id];
-      visited.add(device.id);
-      const partition = [];
-
-      while (queue.length > 0) {
-        const nodeId = queue.shift();
-        partition.push(nodeId);
-        for (const neighbor of (adj[nodeId] || [])) {
-          if (!visited.has(neighbor)) {
-            visited.add(neighbor);
-            queue.push(neighbor);
-          }
-        }
-      }
-      partitions.push(partition);
-    }
-
-    return partitions.map(p => ({
-      devices: p,
-      size: p.length,
-      deviceDetails: this.devices.filter(d => p.includes(d.id)).map(d => ({
-        id: d.id,
-        hostname: d.hostname,
-        ip: d.ip,
-        type: d.type
-      }))
+  // 分区视图：由图分析结果的连通分量派生，保持原响应形状
+  // { devices, size, deviceDetails }，分量与内部列表均按稳定 ID 排序。
+  async getPartitions() {
+    const analysis = await this.getAnalysis();
+    const byId = new Map(this.devices.map(d => [d.id, d]));
+    return analysis.components.map(c => ({
+      devices: c.nodeIds,
+      size: c.size,
+      deviceDetails: c.nodeIds
+        .map(id => byId.get(id))
+        .filter(Boolean)
+        .map(d => ({
+          id: d.id,
+          hostname: d.hostname,
+          ip: d.ip,
+          type: d.type
+        }))
     }));
   }
 

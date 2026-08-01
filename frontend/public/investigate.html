@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>调查工作流 - 网络拓扑监控</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: -apple-system, 'Microsoft YaHei', sans-serif; background: #0f172a; color: #e2e8f0; padding: 20px; }
+    h1 { font-size: 20px; color: #60a5fa; margin-bottom: 12px; }
+    h2 { font-size: 14px; color: #93c5fd; margin: 16px 0 8px; border-bottom: 1px solid #1e293b; padding-bottom: 4px; }
+    .toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+    select, button, .btn { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 6px 12px; font-size: 13px; cursor: pointer; }
+    button:hover { background: #334155; }
+    .badge { font-size: 11px; padding: 2px 8px; border-radius: 10px; background: #334155; color: #94a3b8; }
+    .badge.pinned { background: #14532d; color: #86efac; }
+    .badge.imported { background: #78350f; color: #fcd34d; }
+    .error { background: #7f1d1d; color: #fecaca; padding: 10px 14px; border-radius: 6px; margin: 10px 0; display: none; }
+    .empty { color: #64748b; font-size: 13px; padding: 6px 0; }
+    .win-row { display: flex; gap: 8px; align-items: baseline; padding: 4px 0; border-bottom: 1px dashed #1e293b; }
+    .win-id { color: #7dd3fc; font-family: monospace; min-width: 110px; }
+    .ev-chip, .bridge-chip { display: inline-block; background: #1e293b; border: 1px solid #334155; border-radius: 4px; padding: 2px 8px; font-size: 12px; margin: 2px; font-family: monospace; }
+    .ev-chip.sustained_violation { border-color: #dc2626; color: #fca5a5; }
+    .ev-chip.flapping { border-color: #d97706; color: #fcd34d; }
+    .ev-chip.recovery { border-color: #16a34a; color: #86efac; }
+    .ev-chip.gap { border-color: #64748b; color: #94a3b8; }
+    .incident { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 12px; margin: 8px 0; }
+    .incident.identified { border-left: 4px solid #dc2626; }
+    .incident.resolved { border-left: 4px solid #16a34a; }
+    .incident.unknown { border-left: 4px solid #64748b; }
+    .rc-root { margin: 6px 0; }
+    .rc-path { font-family: monospace; color: #7dd3fc; font-size: 12px; }
+    .conf-high { color: #fca5a5; } .conf-medium { color: #fcd34d; } .conf-low { color: #94a3b8; }
+    .muted { color: #64748b; font-size: 12px; }
+    table { border-collapse: collapse; width: 100%; font-size: 13px; }
+    td, th { border: 1px solid #1e293b; padding: 4px 8px; text-align: left; }
+    #share-link { color: #60a5fa; font-size: 12px; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <h1>调查工作流</h1>
+  <div class="toolbar">
+    <label>分析版本：</label>
+    <select id="version-select"></select>
+    <button id="refresh-btn">刷新当前</button>
+    <button id="share-btn">生成分享链接</button>
+    <button id="export-btn">导出调查包</button>
+    <label class="btn" for="import-input">导入调查包</label>
+    <input type="file" id="import-input" accept="application/json" style="display:none">
+  </div>
+  <div id="share-link"></div>
+  <div id="inv-error" class="error"></div>
+  <div id="investigation"></div>
+  <script src="investigate.js"></script>
+</body>
+</html>
