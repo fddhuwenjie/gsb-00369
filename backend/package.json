@@ -4,7 +4,9 @@
   "description": "Network Topology Visualization & Device Monitoring Backend",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test tests/*.test.js",
+    "bench": "node --expose-gc tests/benchmark.js"
   },
   "dependencies": {
     "cors": "^2.8.5",

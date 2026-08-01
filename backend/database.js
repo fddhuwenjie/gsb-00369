@@ -1,7 +1,7 @@
 const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
 
-const DB_PATH = path.join(__dirname, 'topology.db');
+const DB_PATH = process.env.TOPOLOGY_DB_PATH || path.join(__dirname, 'topology.db');
 
 class Database {
   constructor() {

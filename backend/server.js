@@ -15,7 +15,20 @@ async function initStore() {
   await db.waitReady();
   await store.init();
 }
-initStore();
+const ready = initStore();
+
+// 直接运行时启动服务与模拟定时器；被测试 require 时只导出 app/store/ready。
+if (require.main === module) {
+  setInterval(async () => {
+    await store.simulateStatus();
+  }, 10000);
+
+  app.listen(PORT, () => {
+    console.log(`Backend server running on http://localhost:${PORT}`);
+  });
+}
+
+module.exports = { app, store, ready };
 
 app.get('/api/topology', async (req, res) => {
   res.json(store.getTopology());
@@ -121,7 +134,49 @@ app.post('/api/path/trace', async (req, res) => {
 });
 
 app.get('/api/topology/partitions', async (req, res) => {
-  res.json(store.getPartitions());
+  res.json(await store.getPartitions());
+});
+
+// 图分析：节点/边/分量/桥/关键路径/告警关联 + 相对上次分析的 change set。
+// 路由层不做任何图计算，只转发图模型层结果。
+app.get('/api/topology/analysis', async (req, res) => {
+  res.json(await store.getAnalysis());
+});
+
+// 时间窗口分析：摄入指标快照序列（分批/一次输入结果一致）。
+app.post('/api/topology/windows/ingest', async (req, res) => {
+  const { snapshots } = req.body || {};
+  if (!Array.isArray(snapshots)) return res.status(400).json({ error: 'snapshots array required' });
+  res.json(await store.ingestWindowSnapshots(snapshots));
+});
+
+app.get('/api/topology/windows', (req, res) => {
+  res.json(store.getWindows());
+});
+
+app.get('/api/topology/windows/events', (req, res) => {
+  res.json(store.getWindowEvents(req.query));
+});
+
+app.post('/api/topology/windows/reset', (req, res) => {
+  store.resetWindows();
+  res.json({ success: true });
+});
+
+// 根因关联与影响传播：候选评分/证据路径/置信等级/排除候选/修订记录。
+app.get('/api/topology/rootcause', async (req, res) => {
+  res.json(await store.getRootCause());
+});
+
+// 调查工作流：已知版本列表与固定版本的冻结调查包（分享链接/导出数据源）。
+app.get('/api/investigations', (req, res) => {
+  res.json(store.listInvestigations());
+});
+
+app.get('/api/investigations/:version', async (req, res) => {
+  const bundle = await store.getInvestigation(req.params.version);
+  if (!bundle) return res.status(404).json({ error: 'Version not found' });
+  res.json(bundle);
 });
 
 app.post('/api/topology/snapshot', async (req, res) => {
@@ -248,12 +303,4 @@ app.get('/api/export/pdf', async (req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename=alert-report.html');
   res.send(html);
-});
-
-setInterval(async () => {
-  await store.simulateStatus();
-}, 10000);
-
-app.listen(PORT, () => {
-  console.log(`Backend server running on http://localhost:${PORT}`);
 });
