@@ -61,6 +61,7 @@
           <button id="btn-snapshot" class="btn btn-primary">📸 保存快照</button>
           <button id="btn-snapshots-list" class="btn btn-secondary">📂 快照列表</button>
           <button id="btn-check-partitions" class="btn btn-secondary">🔍 检查网络分区</button>
+          <button id="btn-investigation" class="btn btn-primary">🕵 调查工作流</button>
         </div>
       </div>
 
@@ -253,8 +254,50 @@
         </div>
       </div>
     </div>
+
+    <div id="investigation-modal" class="modal hidden">
+      <div class="modal-content modal-large">
+        <div class="investigation-header">
+          <h3>🕵 调查工作流</h3>
+          <div class="investigation-version">
+            <label>分析版本:</label>
+            <select id="investigation-version-select"></select>
+            <span id="investigation-status" class="toolbar-badge">idle</span>
+            <span id="investigation-pinned" class="toolbar-badge hidden"></span>
+          </div>
+        </div>
+        <div class="investigation-actions">
+          <button id="btn-inv-refresh" class="btn btn-small">刷新到最新</button>
+          <button id="btn-inv-share" class="btn btn-small">🔗 分享链接</button>
+          <button id="btn-inv-export" class="btn btn-small">⬇ 导出</button>
+          <label class="btn btn-small" for="inv-import-file">⬆ 导入</label>
+          <input type="file" id="inv-import-file" accept=".json" style="display:none">
+          <span id="investigation-sharelink" class="investigation-sharelink"></span>
+        </div>
+        <div id="investigation-empty" class="empty-state hidden">当前版本无可调查的结构变化、事件或根因。</div>
+        <div id="investigation-error" class="investigation-error hidden"></div>
+        <div class="investigation-body">
+          <div class="investigation-components">
+            <h4>连通分量</h4>
+            <div id="investigation-component-list"></div>
+          </div>
+          <div class="investigation-timeline">
+            <h4>联动时间轴 <span id="investigation-focus" class="toolbar-badge hidden"></span></h4>
+            <div id="investigation-timeline-list"></div>
+          </div>
+          <div class="investigation-evidence">
+            <h4>根因证据</h4>
+            <div id="investigation-evidence-list"></div>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-close-investigation" class="btn btn-secondary">关闭</button>
+        </div>
+      </div>
+    </div>
   </div>
 
+  <script src="investigation.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

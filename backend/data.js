@@ -1,5 +1,6 @@
 const { v4: uuidv4 } = require('uuid');
 const db = require('./database');
+const graph = require('./graph');
 
 const PRESET_SUBNETS = [
   { id: 'subnet-core', name: '核心网络', cidr: '10.0.1.0/24', color: '#3b82f6' },
@@ -55,6 +56,126 @@ class TopologyStore {
     this.deviceStatus = {};
     this.linkStatus = {};
     this.initialized = false;
+    // Pure graph analysis is delegated to the graph layer. The analyzer holds
+    // the only cache; it is a performance optimization and is always rebuildable
+    // from the current in-memory state (which mirrors the database).
+    this.analyzer = new graph.TopologyAnalyzer();
+    // Time-window analysis over a LOGICAL sample sequence. `windowSeq` is a
+    // monotonic integer index (never wall-clock time) so window/event output is
+    // reproducible from the sample sequence alone.
+    this.windowAnalyzer = new graph.WindowAnalyzer();
+    this.windowSeq = 0;
+    // Root-cause / impact tracking over the same logical sample sequence. Uses
+    // the pure engine + append-only revisions; recomputes only affected
+    // components on recovery or late samples.
+    this.rootCauseAnalyzer = new graph.RootCauseAnalyzer();
+    // Baseline snapshot for investigation change sets: the first observed state
+    // of the current session. The change set is diff(baseline, current), so the
+    // investigation timeline can link structural changes back to components.
+    this.baselineSnapshot = null;
+  }
+
+  /**
+   * Assemble one atomic, version-tagged investigation bundle from a SINGLE
+   * snapshot read, so every section (analysis, windows, events, incidents,
+   * change set, alerts) is mutually consistent and stamped with the same data
+   * version. The frontend consumes these fields directly and never recomputes
+   * bridges, components or root causes.
+   *
+   * @param {Object} [params] analysis params (e.g. utilizationThreshold)
+   * @returns {Promise<Object>} version-pinned bundle
+   */
+  async buildInvestigation(params) {
+    const snapshot = this.buildSnapshot();
+    const version = graph.computeVersion(snapshot);
+    const analysis = this.analyzer.analyze(snapshot, params);
+    const baseline = this.baselineSnapshot || snapshot;
+    const changeSet = graph.diffSnapshots(baseline, snapshot, params || {});
+    const alerts = await this.getAlerts();
+    return {
+      version,
+      generatedFrom: 'graph-model',
+      params: analysis.params,
+      analysis,
+      windows: {
+        params: this.windowAnalyzer.params,
+        windows: this.windowAnalyzer.getWindows(),
+        componentSummaries: this.windowAnalyzer.getComponentSummaries()
+      },
+      events: this.windowAnalyzer.getEvents(),
+      incidents: this.rootCauseAnalyzer.getIncidents(),
+      changeSet,
+      alerts
+    };
+  }
+
+  /**
+   * Capture the current metric snapshot as the next sample in the window
+   * analyzer's logical sequence. Uses an integer seq, not the system clock, so
+   * feeding the same sequence of snapshots always yields the same windows and
+   * event ids. Returns the recompute report (which windows/components changed).
+   */
+  captureWindowSample() {
+    const snapshot = this.buildSnapshot();
+    // The first observed sample becomes the investigation baseline.
+    if (!this.baselineSnapshot) this.baselineSnapshot = snapshot;
+    const report = this.windowAnalyzer.ingestOne(this.windowSeq, snapshot);
+    // Feed the same logical sample to the root-cause tracker so incidents,
+    // impact and revisions advance in lock-step with the window stream.
+    this.rootCauseAnalyzer.ingestOne(this.windowSeq, snapshot);
+    this.windowSeq += 1;
+    return report;
+  }
+
+  /**
+   * Build the timestamp-free snapshot the graph layer consumes. Uses only the
+   * in-memory device/link/metric state (which is loaded from SQLite), never a
+   * raw query, so ordering is irrelevant to the result.
+   */
+  buildSnapshot() {
+    const deviceStatus = {};
+    for (const d of this.devices) {
+      deviceStatus[d.id] = { status: this.deviceStatus[d.id]?.status || 'online' };
+    }
+    const linkMetrics = {};
+    for (const l of this.links) {
+      linkMetrics[l.id] = { utilization: this.linkStatus[l.id]?.utilization ?? 0 };
+    }
+    return {
+      devices: this.devices.map(d => ({
+        id: d.id, hostname: d.hostname, ip: d.ip, type: d.type,
+        ports: d.ports, subnet: d.subnet, x: d.x, y: d.y
+      })),
+      links: this.links.map(l => ({
+        id: l.id, source: l.source, target: l.target,
+        bandwidth: l.bandwidth, broken: !!l.broken
+      })),
+      deviceStatus,
+      linkMetrics
+    };
+  }
+
+  /**
+   * Run full graph analysis via the analyzer (cached by data version). Callers
+   * in the route layer use the returned analysis instead of reimplementing any
+   * graph algorithm.
+   */
+  analyzeTopology(params) {
+    return this.analyzer.analyze(this.buildSnapshot(), params);
+  }
+
+  /**
+   * Invalidate only the cache entries for components touched by a write. Takes
+   * the pre-write snapshot and the affected device ids so the analyzer can map
+   * them to component signatures. Safe to call with an empty set.
+   */
+  _invalidateForDevices(prevSnapshot, deviceIds) {
+    const { componentOf } = graph.connectedComponents(prevSnapshot);
+    const compIds = [];
+    for (const id of deviceIds) {
+      if (componentOf.has(id)) compIds.push(componentOf.get(id));
+    }
+    this.analyzer.invalidateComponents(prevSnapshot, compIds);
   }
 
   async init() {
@@ -152,6 +273,10 @@ class TopologyStore {
         await this._generateLinkAlert(l, next, now);
       }
     }
+
+    // Record this metric update as the next logical sample for time-window
+    // analysis. Advancing the stream recomputes only affected components.
+    this.captureWindowSample();
   }
 
   async _addTrafficSample(linkId, utilization, timestamp) {
@@ -244,26 +369,38 @@ class TopologyStore {
     );
     this.devices.push(device);
     this.deviceStatus[id] = { status: 'online', lastChange: new Date().toISOString() };
+    // New device is its own (isolated) component; nothing existing is affected,
+    // but the data version changes so stale version-scoped results are cleared.
+    this.analyzer.invalidateComponents(this.buildSnapshot(), []);
     return device;
   }
 
   async updateDevice(id, data) {
     const idx = this.devices.findIndex(d => d.id === id);
     if (idx === -1) return null;
+    const prevSnapshot = this.buildSnapshot();
     Object.assign(this.devices[idx], data);
     await db.run(
       'UPDATE devices SET hostname = ?, ip = ?, type = ?, ports = ?, subnet = ?, x = ?, y = ? WHERE id = ?',
       [this.devices[idx].hostname, this.devices[idx].ip, this.devices[idx].type, this.devices[idx].ports, this.devices[idx].subnet, this.devices[idx].x, this.devices[idx].y, id]
     );
+    this._invalidateForDevices(prevSnapshot, [id]);
     return this.devices[idx];
   }
 
   async deleteDevice(id) {
+    const prevSnapshot = this.buildSnapshot();
+    const affected = [id];
+    for (const l of this.links) {
+      if (l.source === id) affected.push(l.target);
+      if (l.target === id) affected.push(l.source);
+    }
     this.devices = this.devices.filter(d => d.id !== id);
     this.links = this.links.filter(l => l.source !== id && l.target !== id);
     delete this.deviceStatus[id];
     await db.run('DELETE FROM devices WHERE id = ?', [id]);
     await db.run('DELETE FROM links WHERE source = ? OR target = ?', [id, id]);
+    this._invalidateForDevices(prevSnapshot, affected);
     return true;
   }
 
@@ -280,52 +417,65 @@ class TopologyStore {
       (l.source === link.source && l.target === link.target) ||
       (l.source === link.target && l.target === link.source)
     )) return null;
+    const prevSnapshot = this.buildSnapshot();
     await db.run(
       'INSERT INTO links (id, source, target, bandwidth, broken) VALUES (?, ?, ?, ?, 0)',
       [link.id, link.source, link.target, link.bandwidth]
     );
     this.links.push(link);
     this.linkStatus[id] = { utilization: Math.floor(Math.random() * 30), lastUpdate: new Date().toISOString() };
+    this._invalidateForDevices(prevSnapshot, [link.source, link.target]);
     return link;
   }
 
   async deleteLink(id) {
+    const prevSnapshot = this.buildSnapshot();
+    const link = this.links.find(l => l.id === id);
+    const affected = link ? [link.source, link.target] : [];
     this.links = this.links.filter(l => l.id !== id);
     delete this.linkStatus[id];
     await db.run('DELETE FROM links WHERE id = ?', [id]);
+    this._invalidateForDevices(prevSnapshot, affected);
     return true;
   }
 
   async breakLink(id) {
     const link = this.links.find(l => l.id === id);
     if (!link) return false;
+    const prevSnapshot = this.buildSnapshot();
     link.broken = true;
     this.linkStatus[id] = { utilization: 0, lastUpdate: new Date().toISOString(), broken: true };
     await db.run('UPDATE links SET broken = 1 WHERE id = ?', [id]);
+    this._invalidateForDevices(prevSnapshot, [link.source, link.target]);
     return true;
   }
 
   async restoreLink(id) {
     const link = this.links.find(l => l.id === id);
     if (!link) return false;
+    const prevSnapshot = this.buildSnapshot();
     link.broken = false;
     this.linkStatus[id] = { utilization: Math.floor(Math.random() * 30), lastUpdate: new Date().toISOString() };
     await db.run('UPDATE links SET broken = 0 WHERE id = ?', [id]);
+    this._invalidateForDevices(prevSnapshot, [link.source, link.target]);
     return true;
   }
 
   getTopology() {
+    // Sort by stable id so repeated reads of the same database state yield an
+    // identical JSON order regardless of SQLite row order. Field meanings are
+    // unchanged; the frontend keys everything by id.
     return {
-      devices: this.devices.map(d => ({
+      devices: graph.sortById(this.devices).map(d => ({
         ...d,
         status: this.deviceStatus[d.id] || { status: 'online' }
       })),
-      links: this.links.map(l => ({
+      links: graph.sortById(this.links).map(l => ({
         ...l,
         status: this.linkStatus[l.id] || { utilization: 0 },
         broken: l.broken
       })),
-      subnets: this.subnets
+      subnets: graph.sortById(this.subnets)
     };
   }
 
@@ -417,77 +567,26 @@ class TopologyStore {
   }
 
   findPath(sourceId, targetId) {
-    const adj = {};
-    this.devices.forEach(d => { adj[d.id] = []; });
-    this.links.forEach(l => {
-      if (l.broken) return;
-      if (adj[l.source]) adj[l.source].push({ nodeId: l.target, linkId: l.id });
-      if (adj[l.target]) adj[l.target].push({ nodeId: l.source, linkId: l.id });
-    });
-
-    const visited = new Set();
-    const queue = [{ nodeId: sourceId, path: [], links: [] }];
-    visited.add(sourceId);
-
-    while (queue.length > 0) {
-      const { nodeId, path, links } = queue.shift();
-      if (nodeId === targetId) {
-        return { devices: [...path, nodeId], links, found: true };
-      }
-      for (const neighbor of (adj[nodeId] || [])) {
-        if (!visited.has(neighbor.nodeId)) {
-          visited.add(neighbor.nodeId);
-          queue.push({
-            nodeId: neighbor.nodeId,
-            path: [...path, nodeId],
-            links: [...links, neighbor.linkId]
-          });
-        }
-      }
-    }
-    return { devices: [], links: [], found: false };
+    // Graph traversal lives entirely in the pure model layer; the store only
+    // supplies the snapshot. Output contract is unchanged: { devices, links,
+    // found }.
+    return graph.findPath(this.buildSnapshot(), sourceId, targetId);
   }
 
   getPartitions() {
-    const adj = {};
-    this.devices.forEach(d => { adj[d.id] = []; });
-    this.links.forEach(l => {
-      if (l.broken) return;
-      if (adj[l.source]) adj[l.source].push(l.target);
-      if (adj[l.target]) adj[l.target].push(l.source);
-    });
-
-    const visited = new Set();
-    const partitions = [];
-
-    for (const device of this.devices) {
-      if (visited.has(device.id)) continue;
-      const queue = [device.id];
-      visited.add(device.id);
-      const partition = [];
-
-      while (queue.length > 0) {
-        const nodeId = queue.shift();
-        partition.push(nodeId);
-        for (const neighbor of (adj[nodeId] || [])) {
-          if (!visited.has(neighbor)) {
-            visited.add(neighbor);
-            queue.push(neighbor);
-          }
-        }
-      }
-      partitions.push(partition);
-    }
-
-    return partitions.map(p => ({
-      devices: p,
-      size: p.length,
-      deviceDetails: this.devices.filter(d => p.includes(d.id)).map(d => ({
-        id: d.id,
-        hostname: d.hostname,
-        ip: d.ip,
-        type: d.type
-      }))
+    // Connected components come from the graph layer. We keep the exact
+    // response shape the frontend expects (devices/size/deviceDetails) and only
+    // map ids to details here. Component order and membership are stably sorted
+    // by the model, never by SQLite row order.
+    const { components } = graph.connectedComponents(this.buildSnapshot());
+    const byId = new Map(this.devices.map(d => [d.id, d]));
+    return components.map(comp => ({
+      devices: comp.deviceIds,
+      size: comp.size,
+      deviceDetails: comp.deviceIds.map(id => {
+        const d = byId.get(id);
+        return { id: d.id, hostname: d.hostname, ip: d.ip, type: d.type };
+      })
     }));
   }
 
