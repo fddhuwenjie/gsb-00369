@@ -1186,6 +1186,241 @@ function initDragAndDrop() {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Investigation workflow (round 4).
+//
+// The controller (investigation.js) owns all state, version pinning and stale-
+// response guarding. This UI layer only renders the controller's view model
+// and highlights the existing D3 canvas using fields that come STRAIGHT from
+// the graph-model bundle (components/bridges/isolated/evidence). It never
+// recomputes bridges, components or root causes.
+// ---------------------------------------------------------------------------
+
+let investigationController = null;
+
+function getInvestigationController() {
+  if (!investigationController) {
+    investigationController = new Investigation.InvestigationController({
+      apiBase: API_BASE,
+      fetchImpl: (url) => fetch(url),
+      onChange: renderInvestigation
+    });
+  }
+  return investigationController;
+}
+
+async function openInvestigation() {
+  document.getElementById('investigation-modal').classList.remove('hidden');
+  const c = getInvestigationController();
+  // Honour a shared pinned version from the page URL, else load the latest.
+  const shared = Investigation.InvestigationController.versionFromLink(window.location.search);
+  if (shared) await c.switchToVersion(shared);
+  else await c.load();
+}
+
+function bindInvestigationEvents() {
+  document.getElementById('btn-close-investigation').addEventListener('click', () => {
+    document.getElementById('investigation-modal').classList.add('hidden');
+    clearInvestigationHighlight();
+  });
+
+  document.getElementById('btn-inv-refresh').addEventListener('click', () => {
+    getInvestigationController().load();
+  });
+
+  document.getElementById('investigation-version-select').addEventListener('change', (e) => {
+    const v = e.target.value;
+    if (v) getInvestigationController().switchToVersion(v);
+  });
+
+  document.getElementById('btn-inv-share').addEventListener('click', () => {
+    const link = getInvestigationController().shareLink(window.location.origin + window.location.pathname);
+    const el = document.getElementById('investigation-sharelink');
+    el.textContent = link || '无可分享版本';
+  });
+
+  document.getElementById('btn-inv-export').addEventListener('click', () => {
+    const payload = getInvestigationController().exportBundle();
+    if (!payload) return;
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.download = `investigation-${payload.version}.json`;
+    a.href = URL.createObjectURL(blob);
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+
+  document.getElementById('inv-import-file').addEventListener('change', (event) => {
+    const file = event.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        getInvestigationController().importBundle(JSON.parse(e.target.result));
+      } catch (err) {
+        const el = document.getElementById('investigation-error');
+        el.textContent = '导入失败: ' + err.message;
+        el.classList.remove('hidden');
+      }
+    };
+    reader.readAsText(file);
+    event.target.value = '';
+  });
+}
+
+function renderInvestigation(state) {
+  const statusEl = document.getElementById('investigation-status');
+  if (statusEl) statusEl.textContent = state.status;
+
+  const pinnedEl = document.getElementById('investigation-pinned');
+  if (pinnedEl) {
+    if (state.pinnedVersion) {
+      pinnedEl.textContent = '📌 ' + state.pinnedVersion.slice(0, 10);
+      pinnedEl.classList.remove('hidden');
+    } else {
+      pinnedEl.classList.add('hidden');
+    }
+  }
+
+  const errEl = document.getElementById('investigation-error');
+  const emptyEl = document.getElementById('investigation-empty');
+  errEl.classList.add('hidden');
+  emptyEl.classList.add('hidden');
+
+  if (state.status === 'error') {
+    errEl.classList.remove('hidden');
+    const e = state.error || {};
+    errEl.textContent = e.kind === 'version-mismatch'
+      ? `版本不一致：请求 ${e.requestedVersion || ''}，当前 ${e.currentVersion || ''}`
+      : `加载失败 (${e.kind || 'error'}): ${e.message || ''}`;
+    return; // never overwrite the existing view with a failed load
+  }
+  if (state.status === 'empty') {
+    emptyEl.classList.remove('hidden');
+  }
+
+  const c = getInvestigationController();
+  const view = c.buildViewModel();
+  renderInvestigationVersionSelect(view, state);
+  renderInvestigationComponents(view, state);
+  renderInvestigationTimeline(c.getFocus(), state);
+  renderInvestigationEvidence(view, state);
+  applyInvestigationHighlight(view, state);
+}
+
+function renderInvestigationVersionSelect(view, state) {
+  const sel = document.getElementById('investigation-version-select');
+  if (!sel || !view) return;
+  // The version list is just the known versions (current + pinned); the model
+  // is the source of truth. We never fabricate versions on the client.
+  const versions = [];
+  if (view.version) versions.push(view.version);
+  if (state.pinnedVersion && !versions.includes(state.pinnedVersion)) versions.push(state.pinnedVersion);
+  sel.innerHTML = versions.map(v =>
+    `<option value="${v}" ${v === view.version ? 'selected' : ''}>${v.slice(0, 12)}</option>`
+  ).join('');
+}
+
+function renderInvestigationComponents(view, state) {
+  const el = document.getElementById('investigation-component-list');
+  if (!el) return;
+  if (!view || view.components.length === 0) { el.innerHTML = '<div class="empty-state">无分量</div>'; return; }
+  el.innerHTML = view.components.map(comp => {
+    const active = state.selection.componentId === comp.id ? ' active' : '';
+    return `<div class="inv-component${active}" data-component-id="${comp.id}">
+      <span class="inv-comp-id">${comp.id}</span>
+      <span class="toolbar-badge">${comp.size} 设备</span>
+    </div>`;
+  }).join('');
+  el.querySelectorAll('.inv-component').forEach(node => {
+    node.addEventListener('click', () => {
+      getInvestigationController().selectComponent(node.dataset.componentId);
+    });
+  });
+}
+
+function renderInvestigationTimeline(focus, state) {
+  const el = document.getElementById('investigation-timeline-list');
+  const focusBadge = document.getElementById('investigation-focus');
+  if (!el) return;
+  if (focusBadge) {
+    if (state.selection.componentId) {
+      focusBadge.textContent = '聚焦 ' + state.selection.componentId;
+      focusBadge.classList.remove('hidden');
+    } else {
+      focusBadge.classList.add('hidden');
+    }
+  }
+  const items = focus ? focus.timeline : [];
+  if (!items || items.length === 0) { el.innerHTML = '<div class="empty-state">无时间轴条目</div>'; return; }
+  el.innerHTML = items.map(t => `
+    <div class="inv-timeline-item lane-${t.lane}" data-key="${t.key}">
+      <span class="inv-lane">${t.lane}</span>
+      <span class="inv-kind">${t.kind}</span>
+      <span class="inv-subject">${t.subjectId || ''}</span>
+      <span class="inv-seq">${t.seq === null || t.seq === undefined ? '' : 'w' + t.seq}</span>
+    </div>
+  `).join('');
+}
+
+function renderInvestigationEvidence(view, state) {
+  const el = document.getElementById('investigation-evidence-list');
+  if (!el) return;
+  if (!view) { el.innerHTML = ''; return; }
+  let incidents = view.incidents;
+  if (state.selection.componentId) {
+    incidents = incidents.filter(i => i.componentId === state.selection.componentId);
+  }
+  if (incidents.length === 0) { el.innerHTML = '<div class="empty-state">无根因结果</div>'; return; }
+  el.innerHTML = incidents.map(inc => {
+    const rc = inc.rootCause;
+    const evidence = rc && rc.evidencePath
+      ? rc.evidencePath.map(f => `<li>${f.fact}${f.linkId ? ' · ' + f.linkId : ''}${f.deviceIds ? ' · ' + f.deviceIds.join(',') : ''}${f.downstream ? ' → ' + f.downstream.join(',') : ''}</li>`).join('')
+      : '';
+    const excluded = (inc.excluded || []).map(e => `<li>${e.candidateId}: ${e.reason}</li>`).join('');
+    return `<div class="inv-incident conf-${inc.confidence}">
+      <div class="inv-incident-head">
+        <span class="inv-comp-id">${inc.componentId}</span>
+        <span class="toolbar-badge">${inc.confidence}</span>
+        ${rc ? `<span class="inv-root">根因: ${rc.subjectId}</span>` : '<span class="inv-root">根因: 未知</span>'}
+      </div>
+      ${rc ? `<div class="inv-impact">影响: ${rc.impactedDeviceIds.join(', ') || '—'}</div>` : ''}
+      ${evidence ? `<ul class="inv-evidence">${evidence}</ul>` : ''}
+      ${excluded ? `<div class="inv-excluded-title">排除候选:</div><ul class="inv-excluded">${excluded}</ul>` : ''}
+    </div>`;
+  }).join('');
+}
+
+function applyInvestigationHighlight(view, state) {
+  clearInvestigationHighlight();
+  if (!view) return;
+  // Highlight bridges and isolated devices straight from the model output.
+  const bridgeSet = new Set(view.bridges);
+  const isolatedSet = new Set(view.isolatedDevices);
+  const compId = state.selection.componentId;
+  const compDeviceSet = compId
+    ? new Set((view.components.find(c => c.id === compId) || {}).deviceIds || [])
+    : null;
+
+  if (typeof linkGroup !== 'undefined' && linkGroup) {
+    linkGroup.selectAll('.link-line').classed('inv-bridge', d => bridgeSet.has(d.id));
+  }
+  if (typeof deviceGroup !== 'undefined' && deviceGroup) {
+    deviceGroup.selectAll('.device-node')
+      .classed('inv-isolated', d => isolatedSet.has(d.id))
+      .classed('inv-focus', d => compDeviceSet ? compDeviceSet.has(d.id) : false);
+  }
+}
+
+function clearInvestigationHighlight() {
+  if (typeof linkGroup !== 'undefined' && linkGroup) {
+    linkGroup.selectAll('.link-line').classed('inv-bridge', false);
+  }
+  if (typeof deviceGroup !== 'undefined' && deviceGroup) {
+    deviceGroup.selectAll('.device-node').classed('inv-isolated', false).classed('inv-focus', false);
+  }
+}
+
 function bindEvents() {
   document.getElementById('btn-trace-path').addEventListener('click', tracePath);
   document.getElementById('btn-clear-path').addEventListener('click', clearPath);
@@ -1193,11 +1428,12 @@ function bindEvents() {
   document.getElementById('btn-export-png').addEventListener('click', exportPNG);
   document.getElementById('btn-export-csv').addEventListener('click', exportCSV);
   document.getElementById('btn-export-pdf').addEventListener('click', exportPDF);
-
   document.getElementById('btn-import-devices').addEventListener('click', openImportModal);
   document.getElementById('btn-snapshot').addEventListener('click', saveSnapshot);
   document.getElementById('btn-snapshots-list').addEventListener('click', showSnapshots);
   document.getElementById('btn-check-partitions').addEventListener('click', checkPartitions);
+  document.getElementById('btn-investigation').addEventListener('click', openInvestigation);
+  bindInvestigationEvents();
 
   document.getElementById('import-file').addEventListener('change', handleImportFile);
   document.getElementById('btn-import-cancel').addEventListener('click', () => {

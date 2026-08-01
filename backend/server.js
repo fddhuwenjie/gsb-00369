@@ -15,7 +15,7 @@ async function initStore() {
   await db.waitReady();
   await store.init();
 }
-initStore();
+const initPromise = initStore();
 
 app.get('/api/topology', async (req, res) => {
   res.json(store.getTopology());
@@ -122,6 +122,86 @@ app.post('/api/path/trace', async (req, res) => {
 
 app.get('/api/topology/partitions', async (req, res) => {
   res.json(store.getPartitions());
+});
+
+app.get('/api/topology/analysis', async (req, res) => {
+  // Full deterministic graph analysis (nodes, edges, components, bridges,
+  // critical paths, alert correlations). All graph work is delegated to the
+  // pure graph layer via the analyzer; the route only forwards the result.
+  const params = {};
+  if (req.query.utilizationThreshold !== undefined) {
+    params.utilizationThreshold = Number(req.query.utilizationThreshold);
+  }
+  res.json(await store.analyzer.analyzeAsync(store.buildSnapshot(), params));
+});
+
+app.get('/api/topology/windows', async (req, res) => {
+  // Time-window analysis over the logical sample sequence. Optionally filtered
+  // to a single window index. Deterministic w.r.t. the ingested sequence; no
+  // system-clock or SQLite-order dependence. All graph work stays in the graph
+  // layer.
+  if (req.query.windowIndex !== undefined) {
+    const w = store.windowAnalyzer.getWindow(Number(req.query.windowIndex));
+    if (!w) return res.status(404).json({ error: 'Window not found' });
+    return res.json(w);
+  }
+  res.json({
+    params: store.windowAnalyzer.params,
+    windows: store.windowAnalyzer.getWindows(),
+    componentSummaries: store.windowAnalyzer.getComponentSummaries()
+  });
+});
+
+app.get('/api/topology/window-events', async (req, res) => {
+  // Query time-window events with optional filters (type, componentId, linkId,
+  // windowIndex). Result order is stable across ingest batching.
+  const filter = {};
+  if (req.query.type) filter.type = req.query.type;
+  if (req.query.componentId) filter.componentId = req.query.componentId;
+  if (req.query.linkId) filter.linkId = req.query.linkId;
+  if (req.query.windowIndex !== undefined) filter.windowIndex = Number(req.query.windowIndex);
+  res.json(store.windowAnalyzer.getEvents(filter));
+});
+
+app.get('/api/topology/incidents', async (req, res) => {
+  // Root-cause incidents with explainable evidence paths, confidence levels and
+  // excluded candidates. Optionally filtered to one component. All correlation
+  // is done in the pure graph layer; the route only forwards the result.
+  if (req.query.componentId) {
+    const inc = store.rootCauseAnalyzer.getIncident(req.query.componentId);
+    if (!inc) return res.status(404).json({ error: 'Incident not found' });
+    return res.json(inc);
+  }
+  res.json(store.rootCauseAnalyzer.getIncidents());
+});
+
+app.get('/api/topology/incidents/revisions', async (req, res) => {
+  // Append-only revision history of root-cause correlations. Optionally scoped
+  // to one component. History is never overwritten in place.
+  res.json(store.rootCauseAnalyzer.getRevisions(req.query.componentId));
+});
+
+app.get('/api/topology/investigation', async (req, res) => {
+  // Atomic, version-tagged bundle linking topology components, change set,
+  // alerts, window events and root-cause evidence — all consistent to one data
+  // version. The frontend consumes these fields directly and never recomputes
+  // any graph algorithm. Passing ?version= pins the view: if the live data
+  // version has moved on, we return 409 with the current version so the client
+  // can decide to refresh rather than silently mixing a new version into an old
+  // pinned view.
+  const params = {};
+  if (req.query.utilizationThreshold !== undefined) {
+    params.utilizationThreshold = Number(req.query.utilizationThreshold);
+  }
+  const bundle = await store.buildInvestigation(params);
+  if (req.query.version !== undefined && req.query.version !== bundle.version) {
+    return res.status(409).json({
+      error: 'version-mismatch',
+      requestedVersion: req.query.version,
+      currentVersion: bundle.version
+    });
+  }
+  res.json(bundle);
 });
 
 app.post('/api/topology/snapshot', async (req, res) => {
@@ -250,10 +330,17 @@ app.get('/api/export/pdf', async (req, res) => {
   res.send(html);
 });
 
-setInterval(async () => {
-  await store.simulateStatus();
-}, 10000);
+// When run directly (`node server.js`) start the periodic simulation and bind
+// the port. When required by tests, export the app/store/ready handle instead
+// so tests can drive the real routes without a background timer or a fixed port.
+if (require.main === module) {
+  setInterval(async () => {
+    await store.simulateStatus();
+  }, 10000);
 
-app.listen(PORT, () => {
-  console.log(`Backend server running on http://localhost:${PORT}`);
-});
+  app.listen(PORT, () => {
+    console.log(`Backend server running on http://localhost:${PORT}`);
+  });
+}
+
+module.exports = { app, store, ready: initPromise };
