@@ -21,6 +21,10 @@ app.get('/api/topology', async (req, res) => {
   res.json(store.getTopology());
 });
 
+app.get('/api/topology/analysis', (req, res) => {
+  res.json(store.getAnalysis());
+});
+
 app.get('/api/devices', async (req, res) => {
   res.json(store.devices);
 });
@@ -122,6 +126,166 @@ app.post('/api/path/trace', async (req, res) => {
 
 app.get('/api/topology/partitions', async (req, res) => {
   res.json(store.getPartitions());
+});
+
+app.get('/api/topology/bridges', (req, res) => {
+  const analysis = store.getAnalysis();
+  res.json(analysis.bridges);
+});
+
+app.get('/api/topology/critical-paths', (req, res) => {
+  const analysis = store.getAnalysis();
+  res.json(analysis.criticalPaths);
+});
+
+app.get('/api/topology/alert-correlations', (req, res) => {
+  const analysis = store.getAnalysis();
+  res.json(analysis.alertCorrelations);
+});
+
+app.get('/api/topology/version', (req, res) => {
+  const analysis = store.getAnalysis();
+  res.json({
+    version: analysis.version,
+    dataVersion: analysis.dataVersion,
+    paramsKey: analysis.paramsKey
+  });
+});
+
+app.get('/api/cache/stats', (req, res) => {
+  res.json(store.cache.getStats());
+});
+
+app.post('/api/metrics/samples', (req, res) => {
+  const { samples, isLateSample, isRecovery } = req.body || {};
+  if (!Array.isArray(samples)) {
+    return res.status(400).json({ error: 'samples array required' });
+  }
+  const result = store.addMetricSamples(samples, { isLateSample, isRecovery });
+  res.json({
+    version: result.version,
+    totalSamples: result.totalSamples,
+    windowCount: result.windowCount,
+    eventCount: result.eventCount,
+    rootCauseRevision: result.rootCauseUpdate?.revision?.revisionNumber || null
+  });
+});
+
+app.get('/api/metrics/windows', (req, res) => {
+  const result = store.getWindowAnalysis();
+  res.json({
+    version: result.version,
+    params: result.params,
+    windows: result.windows,
+    componentSummaries: result.componentSummaries,
+    totalSamples: result.totalSamples,
+    windowCount: result.windowCount,
+    eventCount: result.eventCount
+  });
+});
+
+app.get('/api/metrics/events', (req, res) => {
+  const filter = {};
+  if (req.query.componentId) filter.componentId = req.query.componentId;
+  if (req.query.type) filter.type = req.query.type;
+  if (req.query.severity) filter.severity = req.query.severity;
+  if (req.query.metricType) filter.metricType = req.query.metricType;
+  if (req.query.metricId) filter.metricId = req.query.metricId;
+  if (req.query.windowStart) filter.windowStart = parseInt(req.query.windowStart, 10);
+  if (req.query.windowEnd) filter.windowEnd = parseInt(req.query.windowEnd, 10);
+  res.json(store.getWindowEvents(filter));
+});
+
+app.get('/api/metrics/components/:componentId/windows', (req, res) => {
+  res.json(store.getComponentWindows(req.params.componentId));
+});
+
+app.get('/api/metrics/components/:componentId/summary', (req, res) => {
+  res.json(store.getWindowComponentSummary(req.params.componentId));
+});
+
+app.put('/api/metrics/window-params', (req, res) => {
+  store.setWindowParams(req.body || {});
+  res.json({ success: true, params: store.windowParams });
+});
+
+app.post('/api/metrics/load-from-db', async (req, res) => {
+  const { start, end } = req.body || {};
+  const count = await store.loadSamplesFromDb(start, end);
+  res.json({ loadedSamples: count });
+});
+
+app.get('/api/root-cause/correlations', (req, res) => {
+  const result = store.getRootCauseAnalysis();
+  res.json({
+    correlations: result.correlations,
+    unknownCauses: result.unknownCauses,
+    totalEvents: result.totalEvents,
+    currentRevision: result.currentRevisionNumber
+  });
+});
+
+app.get('/api/root-cause/revisions', (req, res) => {
+  const filter = {};
+  if (req.query.componentId) filter.componentId = req.query.componentId;
+  if (req.query.reason) filter.reason = req.query.reason;
+  if (req.query.sinceRevision) filter.sinceRevision = parseInt(req.query.sinceRevision, 10);
+  res.json(store.getRootCauseRevisions(filter));
+});
+
+app.get('/api/root-cause/components/:componentId/history', (req, res) => {
+  res.json(store.getCorrelationHistory(req.params.componentId));
+});
+
+app.get('/api/investigation/export', (req, res) => {
+  const topology = store.getTopology();
+  const analysis = store.getAnalysis();
+  const windowResult = store.getWindowAnalysis();
+  const rootCauseResult = store.getRootCauseAnalysis();
+  const revisions = store.getRootCauseRevisions();
+  const exportedAt = new Date().toISOString();
+
+  res.json({
+    exportedAt,
+    version: analysis.version,
+    dataVersion: analysis.dataVersion,
+    topology,
+    analysis: {
+      components: analysis.components,
+      bridges: analysis.bridges,
+      criticalPaths: analysis.criticalPaths,
+      alertCorrelations: analysis.alertCorrelations,
+      nodes: analysis.nodes,
+      edges: analysis.edges
+    },
+    windows: {
+      version: windowResult.version,
+      windows: windowResult.windows,
+      events: windowResult.events,
+      componentSummaries: windowResult.componentSummaries
+    },
+    rootCause: {
+      correlations: rootCauseResult.correlations,
+      unknownCauses: rootCauseResult.unknownCauses,
+      revisions
+    }
+  });
+});
+
+app.post('/api/investigation/import', (req, res) => {
+  const bundle = req.body;
+  if (!bundle || !bundle.version) {
+    return res.status(400).json({ error: 'Invalid investigation bundle' });
+  }
+  res.json({
+    success: true,
+    version: bundle.version,
+    exportedAt: bundle.exportedAt,
+    componentCount: bundle.analysis?.components?.length || 0,
+    eventCount: bundle.windows?.events?.length || 0,
+    correlationCount: bundle.rootCause?.correlations?.length || 0,
+    revisionCount: bundle.rootCause?.revisions?.length || 0
+  });
 });
 
 app.post('/api/topology/snapshot', async (req, res) => {
@@ -254,6 +418,10 @@ setInterval(async () => {
   await store.simulateStatus();
 }, 10000);
 
-app.listen(PORT, () => {
-  console.log(`Backend server running on http://localhost:${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Backend server running on http://localhost:${PORT}`);
+  });
+}
+
+module.exports = { app, store, initStore };
