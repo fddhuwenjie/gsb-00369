@@ -61,6 +61,7 @@
           <button id="btn-snapshot" class="btn btn-primary">📸 保存快照</button>
           <button id="btn-snapshots-list" class="btn btn-secondary">📂 快照列表</button>
           <button id="btn-check-partitions" class="btn btn-secondary">🔍 检查网络分区</button>
+          <button id="btn-investigation" class="btn btn-primary">🔬 调查工作流</button>
         </div>
       </div>
 
@@ -214,6 +215,36 @@
       </div>
     </div>
 
+    <div id="investigation-modal" class="modal hidden">
+      <div class="modal-content modal-investigation">
+        <div class="investigation-header">
+          <h3>🔬 调查工作流</h3>
+          <div class="investigation-version-bar">
+            <span id="inv-pinned-version" class="version-badge">未固定版本</span>
+            <button id="btn-inv-refresh" class="btn btn-small">刷新数据</button>
+            <button id="btn-inv-pin" class="btn btn-small btn-primary">固定当前版本</button>
+            <button id="btn-inv-share" class="btn btn-small">复制分享链接</button>
+            <button id="btn-inv-export" class="btn btn-small">📥 导出</button>
+            <button id="btn-inv-import" class="btn btn-small">📤 导入</button>
+            <input type="file" id="inv-import-file" accept=".json" style="display:none">
+            <button class="btn-close" id="btn-close-investigation">&times;</button>
+          </div>
+        </div>
+        <div class="investigation-body">
+          <div class="investigation-timeline" id="inv-timeline">
+            <div class="timeline-empty">加载中...</div>
+          </div>
+          <div class="investigation-detail" id="inv-detail">
+            <div class="detail-empty">选择时间轴上的事件查看详情</div>
+          </div>
+        </div>
+        <div class="investigation-footer">
+          <span id="inv-status" class="inv-status"></span>
+          <span id="inv-revision-info" class="inv-revision"></span>
+        </div>
+      </div>
+    </div>
+
     <div id="device-detail" class="tooltip hidden"></div>
     <div id="link-tooltip" class="tooltip hidden"></div>
 
@@ -256,5 +287,6 @@
   </div>
 
   <script src="app.js"></script>
+  <script src="investigation.js"></script>
 </body>
 </html>

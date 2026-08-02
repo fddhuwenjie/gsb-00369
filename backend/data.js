@@ -1,5 +1,7 @@
 const { v4: uuidv4 } = require('uuid');
 const db = require('./database');
+const { analyzeTopology, tracePath: graphTracePath, getPartitions: graphGetPartitions, WindowAnalyzer, RootCauseTracker, REVISION_REASONS } = require('./graph');
+const { AnalysisCache } = require('./cache/analysisCache');
 
 const PRESET_SUBNETS = [
   { id: 'subnet-core', name: '核心网络', cidr: '10.0.1.0/24', color: '#3b82f6' },
@@ -47,6 +49,12 @@ const PRESET_LINKS = [
   { id: 'link-18', source: 'dev-8', target: 'dev-9', bandwidth: 1000 }
 ];
 
+function compareById(a, b) {
+  if (a.id < b.id) return -1;
+  if (a.id > b.id) return 1;
+  return 0;
+}
+
 class TopologyStore {
   constructor() {
     this.subnets = [];
@@ -55,6 +63,19 @@ class TopologyStore {
     this.deviceStatus = {};
     this.linkStatus = {};
     this.initialized = false;
+    this.cache = new AnalysisCache();
+    this._cachedAnalysis = null;
+    this._cachedSnapshotKey = null;
+    this.windowAnalyzer = null;
+    this.rootCauseTracker = null;
+    this.windowParams = {
+      windowSizeMs: 60000,
+      jitterMinCrossings: 2,
+      sustainedWindows: 3,
+      expectedIntervalMs: 10000,
+      gapThresholdMs: 30000,
+      thresholds: { warning: 80, critical: 90 }
+    };
   }
 
   async init() {
@@ -63,6 +84,7 @@ class TopologyStore {
     await this._loadData();
     this._initStatus();
     this.initialized = true;
+    this._invalidateAnalysis(true);
     console.log('TopologyStore initialized with SQLite persistence');
   }
 
@@ -76,51 +98,122 @@ class TopologyStore {
         );
       }
     }
-    this.subnets = await db.all('SELECT * FROM subnets');
+    this.subnets = (await db.all('SELECT * FROM subnets')).sort(compareById);
   }
 
   async _loadData() {
-    this.devices = await db.all('SELECT * FROM devices');
-    this.links = await db.all('SELECT id, source, target, bandwidth, broken FROM links');
+    const dbDevices = await db.all('SELECT * FROM devices');
+    const dbLinks = await db.all('SELECT id, source, target, bandwidth, broken FROM links');
 
-    if (this.devices.length === 0) {
+    if (dbDevices.length === 0) {
       for (const dev of PRESET_DEVICES) {
         await db.run(
           'INSERT INTO devices (id, hostname, ip, type, ports, subnet, x, y) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
           [dev.id, dev.hostname, dev.ip, dev.type, dev.ports, dev.subnet, dev.x, dev.y]
         );
       }
-      this.devices = PRESET_DEVICES.map(d => ({ ...d }));
+      this.devices = PRESET_DEVICES.map(d => ({ ...d })).sort(compareById);
+    } else {
+      this.devices = dbDevices.map(d => ({ ...d })).sort(compareById);
     }
 
-    if (this.links.length === 0) {
+    if (dbLinks.length === 0) {
       for (const link of PRESET_LINKS) {
         await db.run(
           'INSERT INTO links (id, source, target, bandwidth, broken) VALUES (?, ?, ?, ?, 0)',
           [link.id, link.source, link.target, link.bandwidth]
         );
       }
-      this.links = PRESET_LINKS.map(l => ({ ...l, broken: false }));
+      this.links = PRESET_LINKS.map(l => ({ ...l, broken: false })).sort(compareById);
     } else {
-      this.links = this.links.map(l => ({ ...l, broken: !!l.broken }));
+      this.links = dbLinks.map(l => ({ ...l, broken: !!l.broken })).sort(compareById);
     }
   }
 
   _initStatus() {
-    this.devices.forEach(d => {
-      this.deviceStatus[d.id] = { status: 'online', lastChange: new Date().toISOString() };
-    });
-    this.links.forEach(l => {
+    for (const d of this.devices) {
+      this.deviceStatus[d.id] = { status: 'online', lastChange: new Date(0).toISOString() };
+    }
+    for (const l of this.links) {
       this.linkStatus[l.id] = {
-        utilization: Math.floor(Math.random() * 60),
-        lastUpdate: new Date().toISOString(),
+        utilization: 0,
+        lastUpdate: new Date(0).toISOString(),
         broken: l.broken
       };
+    }
+  }
+
+  _buildSnapshot() {
+    const devices = this.devices.map(d => ({
+      id: d.id,
+      hostname: d.hostname,
+      ip: d.ip,
+      type: d.type,
+      ports: d.ports,
+      subnet: d.subnet,
+      x: d.x,
+      y: d.y,
+      status: this.deviceStatus[d.id]?.status || 'online'
+    }));
+
+    const links = this.links.map(l => ({
+      id: l.id,
+      source: l.source,
+      target: l.target,
+      bandwidth: l.bandwidth,
+      broken: l.broken
+    }));
+
+    const metrics = {
+      devices: {},
+      links: {}
+    };
+
+    for (const [id, s] of Object.entries(this.deviceStatus)) {
+      metrics.devices[id] = { status: s.status };
+    }
+    for (const [id, s] of Object.entries(this.linkStatus)) {
+      metrics.links[id] = { utilization: s.utilization ?? 0 };
+    }
+
+    return { devices, links, metrics, subnets: this.subnets };
+  }
+
+  _invalidateAnalysis(structuralChange = false) {
+    this._cachedAnalysis = null;
+    this._cachedSnapshotKey = null;
+    if (structuralChange) {
+      this.windowAnalyzer = null;
+      this.rootCauseTracker = null;
+    }
+  }
+
+  _getAnalysis() {
+    const snapshot = this._buildSnapshot();
+    const snapshotKey = JSON.stringify({
+      d: snapshot.devices.map(d => `${d.id}:${d.hostname}:${d.ip}:${d.type}:${d.ports}:${d.subnet}:${d.x}:${d.y}:${d.status}`),
+      l: snapshot.links.map(l => `${l.id}:${l.source}:${l.target}:${l.bandwidth}:${l.broken}`),
+      m: Object.entries(snapshot.metrics.links).map(([k, v]) => `${k}:${v.utilization}`).sort(),
+      ms: Object.entries(snapshot.metrics.devices).map(([k, v]) => `${k}:${v.status}`).sort()
     });
+
+    if (this._cachedAnalysis && this._cachedSnapshotKey === snapshotKey) {
+      return this._cachedAnalysis;
+    }
+
+    const analysis = analyzeTopology(snapshot, {
+      thresholds: { warning: 80, critical: 90 },
+      _linkMetrics: snapshot.metrics.links
+    });
+
+    this._cachedAnalysis = analysis;
+    this._cachedSnapshotKey = snapshotKey;
+    return analysis;
   }
 
   async simulateStatus() {
     const now = new Date().toISOString();
+
     for (const d of this.devices) {
       const prev = this.deviceStatus[d.id].status;
       const rand = Math.random();
@@ -140,7 +233,10 @@ class TopologyStore {
 
     for (const l of this.links) {
       if (l.broken) {
-        this.linkStatus[l.id] = { utilization: 0, lastUpdate: now, broken: true };
+        const prev = this.linkStatus[l.id];
+        if (prev.utilization !== 0 || !prev.broken) {
+          this.linkStatus[l.id] = { utilization: 0, lastUpdate: now, broken: true };
+        }
         continue;
       }
       const prev = this.linkStatus[l.id].utilization;
@@ -152,6 +248,19 @@ class TopologyStore {
         await this._generateLinkAlert(l, next, now);
       }
     }
+
+    if (this.windowAnalyzer) {
+      const sample = { timestamp: now, devices: {}, links: {} };
+      for (const [id, s] of Object.entries(this.deviceStatus)) {
+        sample.devices[id] = { status: s.status };
+      }
+      for (const [id, s] of Object.entries(this.linkStatus)) {
+        sample.links[id] = { utilization: s.utilization ?? 0 };
+      }
+      this.windowAnalyzer.addSamples([sample]);
+    }
+
+    this._invalidateAnalysis();
   }
 
   async _addTrafficSample(linkId, utilization, timestamp) {
@@ -243,7 +352,10 @@ class TopologyStore {
       [device.id, device.hostname, device.ip, device.type, device.ports, device.subnet, device.x, device.y]
     );
     this.devices.push(device);
+    this.devices.sort(compareById);
     this.deviceStatus[id] = { status: 'online', lastChange: new Date().toISOString() };
+    this.cache.invalidateByDevice(id);
+    this._invalidateAnalysis(true);
     return device;
   }
 
@@ -255,15 +367,24 @@ class TopologyStore {
       'UPDATE devices SET hostname = ?, ip = ?, type = ?, ports = ?, subnet = ?, x = ?, y = ? WHERE id = ?',
       [this.devices[idx].hostname, this.devices[idx].ip, this.devices[idx].type, this.devices[idx].ports, this.devices[idx].subnet, this.devices[idx].x, this.devices[idx].y, id]
     );
+    this.cache.invalidateByDevice(id);
+    this._invalidateAnalysis(true);
     return this.devices[idx];
   }
 
   async deleteDevice(id) {
+    const affectedLinks = this.links.filter(l => l.source === id || l.target === id);
     this.devices = this.devices.filter(d => d.id !== id);
     this.links = this.links.filter(l => l.source !== id && l.target !== id);
     delete this.deviceStatus[id];
+    for (const l of affectedLinks) {
+      delete this.linkStatus[l.id];
+      this.cache.invalidateByLink(l.id);
+    }
     await db.run('DELETE FROM devices WHERE id = ?', [id]);
     await db.run('DELETE FROM links WHERE source = ? OR target = ?', [id, id]);
+    this.cache.invalidateByDevice(id);
+    this._invalidateAnalysis(true);
     return true;
   }
 
@@ -285,14 +406,26 @@ class TopologyStore {
       [link.id, link.source, link.target, link.bandwidth]
     );
     this.links.push(link);
+    this.links.sort(compareById);
     this.linkStatus[id] = { utilization: Math.floor(Math.random() * 30), lastUpdate: new Date().toISOString() };
+    this.cache.invalidateByLink(id);
+    this.cache.invalidateByDevice(link.source);
+    this.cache.invalidateByDevice(link.target);
+    this._invalidateAnalysis(true);
     return link;
   }
 
   async deleteLink(id) {
+    const link = this.links.find(l => l.id === id);
     this.links = this.links.filter(l => l.id !== id);
     delete this.linkStatus[id];
     await db.run('DELETE FROM links WHERE id = ?', [id]);
+    if (link) {
+      this.cache.invalidateByLink(id);
+      this.cache.invalidateByDevice(link.source);
+      this.cache.invalidateByDevice(link.target);
+    }
+    this._invalidateAnalysis(true);
     return true;
   }
 
@@ -302,6 +435,8 @@ class TopologyStore {
     link.broken = true;
     this.linkStatus[id] = { utilization: 0, lastUpdate: new Date().toISOString(), broken: true };
     await db.run('UPDATE links SET broken = 1 WHERE id = ?', [id]);
+    this.cache.invalidateByLink(id);
+    this._invalidateAnalysis(true);
     return true;
   }
 
@@ -311,21 +446,45 @@ class TopologyStore {
     link.broken = false;
     this.linkStatus[id] = { utilization: Math.floor(Math.random() * 30), lastUpdate: new Date().toISOString() };
     await db.run('UPDATE links SET broken = 0 WHERE id = ?', [id]);
+    this.cache.invalidateByLink(id);
+    this._invalidateAnalysis(true);
     return true;
   }
 
   getTopology() {
+    const analysis = this._getAnalysis();
+    const linkMetrics = {};
+    for (const [id, s] of Object.entries(this.linkStatus)) {
+      linkMetrics[id] = s;
+    }
+
     return {
-      devices: this.devices.map(d => ({
-        ...d,
-        status: this.deviceStatus[d.id] || { status: 'online' }
+      devices: analysis.nodes.map(n => ({
+        id: n.id,
+        hostname: n.hostname,
+        ip: n.ip,
+        type: n.type,
+        ports: n.ports,
+        subnet: n.subnet,
+        x: n.x,
+        y: n.y,
+        status: { status: n.status, lastChange: this.deviceStatus[n.id]?.lastChange }
       })),
-      links: this.links.map(l => ({
-        ...l,
-        status: this.linkStatus[l.id] || { utilization: 0 },
-        broken: l.broken
+      links: analysis.edges.map(e => ({
+        id: e.id,
+        source: e.source,
+        target: e.target,
+        bandwidth: e.bandwidth,
+        broken: e.broken,
+        status: {
+          utilization: linkMetrics[e.id]?.utilization ?? 0,
+          lastUpdate: linkMetrics[e.id]?.lastUpdate,
+          broken: e.broken
+        },
+        isBridge: e.isBridge
       })),
-      subnets: this.subnets
+      subnets: this.subnets,
+      version: analysis.version
     };
   }
 
@@ -417,83 +576,185 @@ class TopologyStore {
   }
 
   findPath(sourceId, targetId) {
-    const adj = {};
-    this.devices.forEach(d => { adj[d.id] = []; });
-    this.links.forEach(l => {
-      if (l.broken) return;
-      if (adj[l.source]) adj[l.source].push({ nodeId: l.target, linkId: l.id });
-      if (adj[l.target]) adj[l.target].push({ nodeId: l.source, linkId: l.id });
-    });
-
-    const visited = new Set();
-    const queue = [{ nodeId: sourceId, path: [], links: [] }];
-    visited.add(sourceId);
-
-    while (queue.length > 0) {
-      const { nodeId, path, links } = queue.shift();
-      if (nodeId === targetId) {
-        return { devices: [...path, nodeId], links, found: true };
-      }
-      for (const neighbor of (adj[nodeId] || [])) {
-        if (!visited.has(neighbor.nodeId)) {
-          visited.add(neighbor.nodeId);
-          queue.push({
-            nodeId: neighbor.nodeId,
-            path: [...path, nodeId],
-            links: [...links, neighbor.linkId]
-          });
-        }
-      }
-    }
-    return { devices: [], links: [], found: false };
+    const analysis = this._getAnalysis();
+    return graphTracePath(analysis, sourceId, targetId);
   }
 
   getPartitions() {
-    const adj = {};
-    this.devices.forEach(d => { adj[d.id] = []; });
-    this.links.forEach(l => {
-      if (l.broken) return;
-      if (adj[l.source]) adj[l.source].push(l.target);
-      if (adj[l.target]) adj[l.target].push(l.source);
-    });
-
-    const visited = new Set();
-    const partitions = [];
-
-    for (const device of this.devices) {
-      if (visited.has(device.id)) continue;
-      const queue = [device.id];
-      visited.add(device.id);
-      const partition = [];
-
-      while (queue.length > 0) {
-        const nodeId = queue.shift();
-        partition.push(nodeId);
-        for (const neighbor of (adj[nodeId] || [])) {
-          if (!visited.has(neighbor)) {
-            visited.add(neighbor);
-            queue.push(neighbor);
-          }
-        }
-      }
-      partitions.push(partition);
-    }
+    const analysis = this._getAnalysis();
+    const partitions = graphGetPartitions(analysis);
+    const deviceMap = new Map(this.devices.map(d => [d.id, d]));
 
     return partitions.map(p => ({
-      devices: p,
-      size: p.length,
-      deviceDetails: this.devices.filter(d => p.includes(d.id)).map(d => ({
-        id: d.id,
-        hostname: d.hostname,
-        ip: d.ip,
-        type: d.type
-      }))
+      devices: p.devices,
+      size: p.size,
+      deviceDetails: p.devices
+        .map(id => deviceMap.get(id))
+        .filter(Boolean)
+        .sort(compareById)
+        .map(d => ({
+          id: d.id,
+          hostname: d.hostname,
+          ip: d.ip,
+          type: d.type
+        }))
     }));
+  }
+
+  getAnalysis() {
+    return this._getAnalysis();
+  }
+
+  _ensureWindowAnalyzer() {
+    const analysis = this._getAnalysis();
+    if (!this.windowAnalyzer || this.windowAnalyzer.dataVersion !== analysis.dataVersion) {
+      this.windowAnalyzer = new WindowAnalyzer(analysis, this.windowParams);
+      this.rootCauseTracker = new RootCauseTracker(analysis);
+    }
+    if (this.rootCauseTracker) {
+      this.rootCauseTracker.updateAnalysis(analysis);
+    }
+    return this.windowAnalyzer;
+  }
+
+  _updateRootCauseAnalysis(reason, metadata) {
+    if (!this.windowAnalyzer || !this.rootCauseTracker) return null;
+    const events = this.windowAnalyzer.getEvents();
+    const result = this.rootCauseTracker.updateEvents(events, reason, metadata);
+    return result;
+  }
+
+  addMetricSamples(samples, options = {}) {
+    const analyzer = this._ensureWindowAnalyzer();
+    const normalized = samples.map(s => ({
+      timestamp: s.timestamp,
+      devices: s.devices || {},
+      links: s.links || {}
+    }));
+
+    const prevEventCount = analyzer.events.length;
+    const result = analyzer.addSamples(normalized);
+    const newEventCount = analyzer.events.length;
+
+    let rootCauseUpdate = null;
+    if (newEventCount > prevEventCount || options.force) {
+      const reason = options.isLateSample ? REVISION_REASONS.LATE_SAMPLE
+                  : options.isRecovery ? REVISION_REASONS.RECOVERY
+                  : REVISION_REASONS.NEW_EVIDENCE;
+      rootCauseUpdate = this._updateRootCauseAnalysis(reason, {
+        sampleCount: samples.length,
+        isLateSample: !!options.isLateSample,
+        isRecovery: !!options.isRecovery
+      });
+    }
+
+    return {
+      ...result,
+      rootCauseUpdate
+    };
+  }
+
+  getWindowAnalysis() {
+    const analyzer = this._ensureWindowAnalyzer();
+    return analyzer.getResult();
+  }
+
+  getWindowEvents(filter = {}) {
+    const analyzer = this._ensureWindowAnalyzer();
+    return analyzer.getEvents(filter);
+  }
+
+  getComponentWindows(componentId) {
+    const analyzer = this._ensureWindowAnalyzer();
+    return analyzer.getComponentWindows(componentId);
+  }
+
+  getWindowComponentSummary(componentId) {
+    const analyzer = this._ensureWindowAnalyzer();
+    return analyzer.getComponentSummary(componentId);
+  }
+
+  getRootCauseAnalysis() {
+    this._ensureWindowAnalyzer();
+    if (this.rootCauseTracker && this.rootCauseTracker.currentResult) {
+      return this.rootCauseTracker.getResult();
+    }
+    const events = this.windowAnalyzer ? this.windowAnalyzer.getEvents() : [];
+    if (this.rootCauseTracker) {
+      this.rootCauseTracker.updateEvents(events, REVISION_REASONS.INITIAL);
+      return this.rootCauseTracker.getResult();
+    }
+    return { correlations: [], unknownCauses: [], revisions: [], totalEvents: events.length };
+  }
+
+  getRootCauseRevisions(filter = {}) {
+    this._ensureWindowAnalyzer();
+    if (!this.rootCauseTracker) return [];
+    return this.rootCauseTracker.getRevisions(filter);
+  }
+
+  getCorrelationHistory(componentId) {
+    this._ensureWindowAnalyzer();
+    if (!this.rootCauseTracker) return [];
+    return this.rootCauseTracker.getCorrelationHistory(componentId);
+  }
+
+  setWindowParams(params) {
+    this.windowParams = {
+      ...this.windowParams,
+      ...params,
+      thresholds: { ...this.windowParams.thresholds, ...(params.thresholds || {}) }
+    };
+    this.windowAnalyzer = null;
+    this.rootCauseTracker = null;
+  }
+
+  async loadSamplesFromDb(startTime, endTime) {
+    let sql = 'SELECT link_id, utilization, timestamp FROM traffic_samples';
+    const params = [];
+    const conditions = [];
+    if (startTime) {
+      conditions.push('timestamp >= ?');
+      params.push(startTime);
+    }
+    if (endTime) {
+      conditions.push('timestamp <= ?');
+      params.push(endTime);
+    }
+    if (conditions.length > 0) {
+      sql += ' WHERE ' + conditions.join(' AND ');
+    }
+    sql += ' ORDER BY timestamp ASC';
+
+    const rows = await db.all(sql, params);
+
+    const samplesByTs = new Map();
+    for (const row of rows) {
+      if (!samplesByTs.has(row.timestamp)) {
+        samplesByTs.set(row.timestamp, { timestamp: row.timestamp, links: {}, devices: {} });
+      }
+      const sample = samplesByTs.get(row.timestamp);
+      sample.links[row.link_id] = { utilization: row.utilization };
+    }
+
+    const samples = Array.from(samplesByTs.values()).sort((a, b) =>
+      new Date(a.timestamp) - new Date(b.timestamp)
+    );
+
+    if (samples.length > 0) {
+      this.addMetricSamples(samples);
+    }
+    return samples.length;
   }
 
   async saveSnapshot(name = null) {
     const id = 'snap-' + uuidv4().slice(0, 8);
-    const snapshotData = JSON.stringify(this.getTopology());
+    const topologyData = this.getTopology();
+    const snapshotData = JSON.stringify({
+      devices: topologyData.devices,
+      links: topologyData.links,
+      subnets: topologyData.subnets
+    });
     const createdAt = new Date().toISOString();
     await db.run(
       'INSERT INTO topology_snapshots (id, name, snapshot_data, created_at) VALUES (?, ?, ?, ?)',
@@ -565,14 +826,14 @@ class TopologyStore {
       bySubnet[d.subnet].push({ ...d, importIndex: idx });
     });
 
-    Object.keys(bySubnet).forEach(subnetId => {
+    Object.keys(bySubnet).sort().forEach(subnetId => {
       const subnetDevices = bySubnet[subnetId];
       const switches = subnetDevices.filter(d => d.type === 'switch');
       const others = subnetDevices.filter(d => d.type !== 'switch');
 
       others.forEach(dev => {
         if (switches.length > 0) {
-          const targetSwitch = switches[Math.floor(Math.random() * switches.length)];
+          const targetSwitch = switches[0];
           suggestions.push({
             source: dev.hostname,
             target: targetSwitch.hostname,
