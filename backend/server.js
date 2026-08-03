@@ -4,7 +4,7 @@ const { TopologyStore } = require('./data');
 const db = require('./database');
 
 const app = express();
-const PORT = 8369;
+const PORT = process.env.PORT || 8369;
 const store = new TopologyStore();
 
 app.use(cors());
@@ -15,53 +15,68 @@ async function initStore() {
   await db.waitReady();
   await store.init();
 }
-initStore();
+const ready = initStore();
+
+app.get('/api/health', async (req, res) => {
+  await ready;
+  res.json({ status: 'ok', version: store.getCurrentVersion() });
+});
 
 app.get('/api/topology', async (req, res) => {
+  await ready;
   res.json(store.getTopology());
 });
 
 app.get('/api/devices', async (req, res) => {
+  await ready;
   res.json(store.devices);
 });
 
 app.post('/api/devices', async (req, res) => {
+  await ready;
   const device = await store.addDevice(req.body);
   res.json(device);
 });
 
 app.put('/api/devices/:id', async (req, res) => {
+  await ready;
   const device = await store.updateDevice(req.params.id, req.body);
   if (!device) return res.status(404).json({ error: 'Device not found' });
   res.json(device);
 });
 
 app.delete('/api/devices/:id', async (req, res) => {
+  await ready;
   await store.deleteDevice(req.params.id);
   res.json({ success: true });
 });
 
 app.get('/api/links', async (req, res) => {
+  await ready;
   res.json(store.links);
 });
 
 app.post('/api/links', async (req, res) => {
+  await ready;
   const link = await store.addLink(req.body);
   if (!link) return res.status(400).json({ error: 'Link already exists or invalid' });
   res.json(link);
 });
 
 app.delete('/api/links/:id', async (req, res) => {
+  await ready;
   await store.deleteLink(req.params.id);
   res.json({ success: true });
 });
 
 app.post('/api/links/:id/break', async (req, res) => {
+  await ready;
   await store.breakLink(req.params.id);
   res.json({ success: true });
 });
 
 app.post('/api/links/:id/restore', async (req, res) => {
+  await ready;
   await store.restoreLink(req.params.id);
   res.json({ success: true });
 });
@@ -121,7 +136,183 @@ app.post('/api/path/trace', async (req, res) => {
 });
 
 app.get('/api/topology/partitions', async (req, res) => {
+  await ready;
   res.json(store.getPartitions());
+});
+
+app.get('/api/topology/analysis', async (req, res) => {
+  await ready;
+  const params = {
+    includeBridges: req.query.bridges !== 'false',
+    includeCriticalPath: req.query.criticalPath !== 'false',
+    includeAlertCorrelation: req.query.alerts !== 'false'
+  };
+  const result = await store.analyzeTopology(params);
+  res.json(result);
+});
+
+app.post('/api/topology/diff', async (req, res) => {
+  await ready;
+  const previousSnapshot = req.body && req.body.previous;
+  if (!previousSnapshot) return res.status(400).json({ error: 'previous snapshot required' });
+  const diff = await store.diffSince(previousSnapshot);
+  res.json(diff);
+});
+
+app.get('/api/topology/version', async (req, res) => {
+  await ready;
+  res.json({ version: store.getCurrentVersion() });
+});
+
+app.get('/api/topology/cache/stats', async (req, res) => {
+  await ready;
+  res.json(store.cacheStats());
+});
+
+app.post('/api/topology/cache/invalidate', async (req, res) => {
+  await ready;
+  store.graph.cache.clear();
+  res.json({ success: true });
+});
+
+app.get('/api/topology/windows/analysis', async (req, res) => {
+  await ready;
+  const result = await store.analyzeWindowRange(req.query);
+  res.json(result);
+});
+
+app.post('/api/topology/windows/analysis', async (req, res) => {
+  await ready;
+  const body = req.body || {};
+  const result = await store.analyzeWindowRange({
+    start: body.start,
+    end: body.end,
+    samples: body.samples,
+    windowMs: body.windowMs,
+    origin: body.origin,
+    persistenceWindows: body.persistenceWindows,
+    gapToleranceWindows: body.gapToleranceWindows,
+    warningThreshold: body.warningThreshold,
+    criticalThreshold: body.criticalThreshold
+  });
+  res.json(result);
+});
+
+app.post('/api/topology/windows/ingest', async (req, res) => {
+  await ready;
+  const body = req.body || {};
+  const samples = body.samples;
+  if (!Array.isArray(samples)) {
+    return res.status(400).json({ error: 'samples array required' });
+  }
+  const result = await store.ingestWindowSamples(samples);
+  res.json({ success: true, ...result });
+});
+
+app.post('/api/topology/windows/init', async (req, res) => {
+  await ready;
+  const body = req.body || {};
+  store.initWindowIngest({
+    windowMs: body.windowMs,
+    origin: body.origin,
+    persistenceWindows: body.persistenceWindows,
+    gapToleranceWindows: body.gapToleranceWindows,
+    warningThreshold: body.warningThreshold,
+    criticalThreshold: body.criticalThreshold
+  });
+  res.json({ success: true });
+});
+
+app.get('/api/topology/windows/state', async (req, res) => {
+  await ready;
+  res.json(store.getWindowState());
+});
+
+app.get('/api/topology/windows/events', async (req, res) => {
+  await ready;
+  const filter = {};
+  if (req.query.componentId) filter.componentId = req.query.componentId;
+  if (req.query.type) filter.type = req.query.type;
+  if (req.query.severity) filter.severity = req.query.severity;
+  if (req.query.seriesId) filter.seriesId = req.query.seriesId;
+  res.json(store.queryWindowEvents(filter));
+});
+
+app.get('/api/topology/windows/:componentId', async (req, res) => {
+  await ready;
+  res.json(store.graph.getWindows(req.params.componentId));
+});
+
+app.post('/api/correlation/analyze', async (req, res) => {
+  await ready;
+  const body = req.body || {};
+  const result = store.correlateNow(body.windowEvents || null, body.changes || []);
+  res.json(result);
+});
+
+app.get('/api/correlation/propagation/:linkId', async (req, res) => {
+  await ready;
+  res.json(store.propagationFor(req.params.linkId));
+});
+
+app.post('/api/correlation/init', async (req, res) => {
+  await ready;
+  store.initCorrelation();
+  res.json({ success: true });
+});
+
+app.post('/api/correlation/revise', async (req, res) => {
+  await ready;
+  const body = req.body || {};
+  const result = store.reviseCorrelation(body.windowEvents || [], body.changes || [], body.options || {});
+  res.json(result);
+});
+
+app.get('/api/correlation/history', async (req, res) => {
+  await ready;
+  res.json(store.getCorrelationHistory());
+});
+
+app.get('/api/correlation/active', async (req, res) => {
+  await ready;
+  res.json(store.getCorrelationActive());
+});
+
+app.get('/api/correlation/revisions/:id', async (req, res) => {
+  await ready;
+  const revision = store.getCorrelationRevision(req.params.id);
+  if (!revision) return res.status(404).json({ error: 'Revision not found' });
+  res.json(revision);
+});
+
+app.get('/api/investigation', async (req, res) => {
+  await ready;
+  const bundle = store.buildInvestigation({});
+  res.json(bundle);
+});
+
+app.get('/api/investigation/export', async (req, res) => {
+  await ready;
+  const bundle = store.buildInvestigation({});
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Content-Disposition', 'attachment; filename="investigation-' + bundle.version + '.json"');
+  res.send(JSON.stringify(bundle, null, 2));
+});
+
+app.post('/api/investigation/import', async (req, res) => {
+  await ready;
+  const bundle = req.body && req.body.bundle ? req.body.bundle : req.body;
+  if (!bundle || !bundle.version || !bundle.analysis) {
+    return res.status(400).json({ error: 'invalid investigation bundle' });
+  }
+  res.json({
+    version: bundle.version,
+    timeline: bundle.timeline || [],
+    componentCount: (bundle.analysis.components || []).length,
+    bridgeCount: (bundle.analysis.bridges || []).length,
+    eventCount: ((bundle.windows && bundle.windows.events) || []).length,
+    correlationHistoryCount: ((bundle.correlation && bundle.correlation.history) || []).length
+  });
 });
 
 app.post('/api/topology/snapshot', async (req, res) => {
@@ -250,10 +441,21 @@ app.get('/api/export/pdf', async (req, res) => {
   res.send(html);
 });
 
-setInterval(async () => {
-  await store.simulateStatus();
-}, 10000);
+if (process.env.NODE_ENV !== 'test' && process.env.DISABLE_SIMULATION !== '1') {
+  setInterval(async () => {
+    try {
+      await ready;
+      await store.simulateStatus();
+    } catch (err) {
+      console.error('simulateStatus error:', err.message);
+    }
+  }, 10000);
+}
 
-app.listen(PORT, () => {
-  console.log(`Backend server running on http://localhost:${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Backend server running on http://localhost:${PORT}`);
+  });
+}
+
+module.exports = { app, store, ready };
