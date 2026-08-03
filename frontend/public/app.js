@@ -1301,10 +1301,16 @@ async function init() {
   initSimulation();
   initDragAndDrop();
   bindEvents();
+  if (window.Investigation) {
+    window.Investigation.init();
+    window.Investigation.maybeLoadFromUrl();
+  }
 
   setInterval(async () => {
     await fetchTopology();
     if (alertPanelOpen) fetchAlerts();
+    // The investigation panel is version-pinned: periodic topology refreshes
+    // update only the canvas, never overwrite the pinned bundle (Investigation.pinnedBundle).
   }, 10000);
 
   setTimeout(() => {

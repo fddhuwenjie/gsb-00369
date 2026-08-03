@@ -97,6 +97,9 @@
           <span id="partition-info" class="toolbar-badge hidden" style="background: rgba(239, 68, 68, 0.2); color: #ef4444;">网络已分区</span>
         </div>
         <div class="toolbar-right">
+          <button id="btn-investigation" class="btn btn-toolbar">
+            🧭 调查工作流
+          </button>
           <button id="btn-alert-panel" class="btn btn-toolbar">
             🔔 告警 <span id="alert-count" class="badge">0</span>
           </button>
@@ -142,6 +145,52 @@
             <button id="btn-query-history" class="btn btn-small">查询</button>
           </div>
           <div class="alert-history-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="investigation-modal" class="modal hidden">
+      <div class="modal-content modal-investigation">
+        <div class="investigation-header">
+          <h3>🧭 调查工作流</h3>
+          <div class="investigation-version">
+            <span class="version-label">固定版本:</span>
+            <code id="inv-version">—</code>
+            <button id="btn-inv-refresh" class="btn btn-small" title="加载当前版本">⟳ 加载当前</button>
+            <button id="btn-inv-share" class="btn btn-small">🔗 复制分享链接</button>
+            <button id="btn-inv-export" class="btn btn-small">⬇ 导出</button>
+            <label class="btn btn-small file-label">
+              ⬆ 导入<input type="file" id="inv-import-file" accept="application/json" hidden>
+            </label>
+          </div>
+          <button class="btn-close" id="btn-close-investigation">&times;</button>
+        </div>
+        <div id="inv-error" class="inv-error hidden"></div>
+        <div class="investigation-body">
+          <div class="inv-timeline-section">
+            <h4>统一时间轴</h4>
+            <div id="inv-timeline" class="inv-timeline">
+              <div class="inv-empty">点击"加载当前"以固定一个分析版本</div>
+            </div>
+          </div>
+          <div class="inv-detail-section">
+            <div class="inv-block">
+              <h4>连通分量 <span id="inv-component-count" class="inv-count">0</span></h4>
+              <div id="inv-components" class="inv-list"></div>
+            </div>
+            <div class="inv-block">
+              <h4>窗口事件 <span id="inv-event-count" class="inv-count">0</span></h4>
+              <div id="inv-events" class="inv-list"></div>
+            </div>
+            <div class="inv-block">
+              <h4>Change Set</h4>
+              <div id="inv-changes" class="inv-list"></div>
+            </div>
+            <div class="inv-block">
+              <h4>根因与证据路径</h4>
+              <div id="inv-correlation" class="inv-correlation"></div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -255,6 +304,7 @@
     </div>
   </div>
 
+  <script src="investigation.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

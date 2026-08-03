@@ -1,7 +1,15 @@
 const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
+const fs = require('fs');
 
-const DB_PATH = path.join(__dirname, 'topology.db');
+const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'topology.db');
+
+if (process.env.DB_PATH) {
+  const dir = path.dirname(DB_PATH);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+}
 
 class Database {
   constructor() {
